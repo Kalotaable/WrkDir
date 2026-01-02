@@ -14,7 +14,29 @@ import numpy as np
 import matplotlib.pyplot as plt
 from dataclasses import dataclass
 from typing import List, Tuple, Dict, Optional
+import matplotlib.animation as animation
 
+def robot_triangle(pose, size=0.18):
+    """
+    Returns 3x2 points of a triangle representing a robot at pose [x,y,theta].
+    """
+    x, y, th = float(pose[0]), float(pose[1]), float(pose[2])
+    # Triangle in robot frame (pointing +x)
+    pts = np.array([
+        [ size,  0.0],
+        [-size*0.6,  size*0.5],
+        [-size*0.6, -size*0.5],
+    ], dtype=float)
+    R = rot2d(th)
+    pts_w = (pts @ R.T) + np.array([x, y])
+    return pts_w
+
+def set_poly(poly, pts):
+    poly.set_xy(pts)
+
+def init_line(ax, label=None):
+    (ln,) = ax.plot([], [], linewidth=2, label=label)
+    return ln
 
 # -----------------------------
 # Utilities
@@ -163,6 +185,55 @@ class KinematicsOdometrySim:
 # -----------------------------
 # Task 2: Map + A* + Control
 # -----------------------------
+
+def is_free_xy(gm: GridMap, inflated: np.ndarray, x: float, y: float) -> bool:
+    i, j = gm.world_to_cell(x, y)
+    return inflated[i, j] == 0
+
+def segment_is_free(gm: GridMap, inflated: np.ndarray, p0: np.ndarray, p1: np.ndarray) -> bool:
+    """
+    Check that the line segment p0->p1 stays in free space by sampling along it.
+    This prevents 'corner cutting' through inflated obstacles.
+    """
+    x0, y0 = float(p0[0]), float(p0[1])
+    x1, y1 = float(p1[0]), float(p1[1])
+    dist = math.hypot(x1 - x0, y1 - y0)
+    step = gm.res_m * 0.5
+    n = max(2, int(math.ceil(dist / step)))
+
+    for k in range(1, n + 1):
+        a = k / n
+        xs = x0 + a * (x1 - x0)
+        ys = y0 + a * (y1 - y0)
+        if not is_free_xy(gm, inflated, xs, ys):
+            return False
+    return True
+
+def draw_obstacles_with_clearance(ax, gm: GridMap, occ: np.ndarray, inflated: np.ndarray):
+    """
+    Visualize:
+      - inflated region (translucent) = obstacle + clearance
+      - original obstacles (solid) on top
+    Returns (im_infl, im_occ) so you can update them in animations.
+    """
+    extent = [0, gm.size_m, 0, gm.size_m]
+
+    infl_mask = np.ma.masked_where(inflated == 0, inflated)
+    occ_mask  = np.ma.masked_where(occ == 0, occ)
+
+    # Draw translucent inflated region first
+    im_infl = ax.imshow(
+        infl_mask, origin="lower", extent=extent,
+        interpolation="nearest", alpha=0.25
+    )
+
+    # Draw original obstacles solid on top
+    im_occ = ax.imshow(
+        occ_mask, origin="lower", extent=extent,
+        interpolation="nearest", alpha=1.0
+    )
+    return im_infl, im_occ
+
 class GridMap:
     """
     2D occupancy grid in world coords [0, size] x [0, size].
@@ -191,18 +262,29 @@ class GridMap:
         i1, j1 = self.world_to_cell(x1, y1)
         self.occ[i0:i1 + 1, j0:j1 + 1] = 1
 
-    def inflate(self, radius_m: float) -> np.ndarray:
-        """Inflate obstacles by radius (robot size) in cells."""
-        r = int(np.ceil(radius_m / self.res_m))
-        inflated = self.occ.copy()
-        if r <= 0:
-            return inflated
-        occ_idx = np.argwhere(self.occ == 1)
-        for (i, j) in occ_idx:
-            i0, i1 = max(0, i - r), min(self.n - 1, i + r)
-            j0, j1 = max(0, j - r), min(self.n - 1, j + r)
-            inflated[i0:i1 + 1, j0:j1 + 1] = 1
+def inflate(self, radius_m: float) -> np.ndarray:
+    """Inflate obstacles by radius (robot + safety margin) using a circular kernel."""
+    r = int(np.ceil(radius_m / self.res_m))
+    inflated = self.occ.copy()
+    if r <= 0:
         return inflated
+
+    # Precompute circular offsets
+    offsets = []
+    rr = r * r
+    for di in range(-r, r + 1):
+        for dj in range(-r, r + 1):
+            if di * di + dj * dj <= rr:
+                offsets.append((di, dj))
+
+    occ_idx = np.argwhere(self.occ == 1)
+    for (i, j) in occ_idx:
+        for (di, dj) in offsets:
+            ni, nj = i + di, j + dj
+            if 0 <= ni < self.n and 0 <= nj < self.n:
+                inflated[ni, nj] = 1
+    return inflated
+
 
 
 def astar(grid: np.ndarray, start: Tuple[int, int], goal: Tuple[int, int]) -> Optional[List[Tuple[int, int]]]:
@@ -510,37 +592,65 @@ def sense_landmarks(
 # -----------------------------
 # Demo pipelines for Task 1/2/3
 # -----------------------------
-def task1_demo():
+def task1_demo_animated():
     dd = DifferentialDrive(DiffDriveParams())
     sim = KinematicsOdometrySim(dd, NoiseParams(wheel_sigma=0.03))
 
     cmds = sim.square_open_loop_commands(side_m=1.0, v_mps=0.22, turn_rate_rps=0.9)
     x0 = np.array([1.0, 1.0, 0.0], dtype=float)
-
     data = sim.run(x0, cmds)
     gt, od = data["gt"], data["odom"]
 
-    drift_xy = np.linalg.norm(gt[-1, :2] - od[-1, :2])
-    drift_th = abs(wrap_angle(gt[-1, 2] - od[-1, 2]))
+    fig, ax = plt.subplots()
+    ax.set_title("Task 1 (Animated): Square Path — GT vs Odometry")
+    ax.set_xlabel("x (m)")
+    ax.set_ylabel("y (m)")
+    ax.grid(True)
+    ax.axis("equal")
 
-    plt.figure()
-    plt.plot(gt[:, 0], gt[:, 1], label="Ground-truth")
-    plt.plot(od[:, 0], od[:, 1], label="Odometry (predicted)")
-    plt.axis("equal")
-    plt.grid(True)
-    plt.title(f"Task 1: Square Path (Drift: {drift_xy:.3f} m, Heading err: {math.degrees(drift_th):.2f} deg)")
-    plt.xlabel("x (m)")
-    plt.ylabel("y (m)")
-    plt.legend()
+    # Set bounds
+    xmin = min(gt[:,0].min(), od[:,0].min()) - 0.5
+    xmax = max(gt[:,0].max(), od[:,0].max()) + 0.5
+    ymin = min(gt[:,1].min(), od[:,1].min()) - 0.5
+    ymax = max(gt[:,1].max(), od[:,1].max()) + 0.5
+    ax.set_xlim(xmin, xmax)
+    ax.set_ylim(ymin, ymax)
 
-    plt.figure()
-    plt.plot(data["time"], np.linalg.norm(gt[:, :2] - od[:, :2], axis=1))
-    plt.grid(True)
-    plt.title("Task 1: Position Error vs Time (Odometry drift accumulation)")
-    plt.xlabel("time (s)")
-    plt.ylabel("pos error (m)")
+    ln_gt = init_line(ax, "Ground-truth")
+    ln_od = init_line(ax, "Odometry")
+    ax.legend(loc="upper right")
 
-    return data
+    # Robot icons (polygons)
+    gt_poly = plt.Polygon(robot_triangle(gt[0]), closed=True)
+    od_poly = plt.Polygon(robot_triangle(od[0]), closed=True)
+    ax.add_patch(gt_poly)
+    ax.add_patch(od_poly)
+
+    # Optional: small dots for current positions
+    (gt_dot,) = ax.plot([], [], marker="o")
+    (od_dot,) = ax.plot([], [], marker="o")
+
+    # Speed: skip frames if you want faster
+    stride = 2
+    frames = range(0, len(gt), stride)
+
+    def update(k):
+        i = k
+        ln_gt.set_data(gt[:i+1, 0], gt[:i+1, 1])
+        ln_od.set_data(od[:i+1, 0], od[:i+1, 1])
+
+        set_poly(gt_poly, robot_triangle(gt[i]))
+        set_poly(od_poly, robot_triangle(od[i]))
+
+        gt_dot.set_data([gt[i,0]], [gt[i,1]])
+        od_dot.set_data([od[i,0]], [od[i,1]])
+
+        drift = np.linalg.norm(gt[i, :2] - od[i, :2])
+        ax.set_title(f"Task 1 (Animated): Drift = {drift:.3f} m")
+        return ln_gt, ln_od, gt_poly, od_poly, gt_dot, od_dot
+
+    ani = animation.FuncAnimation(fig, update, frames=frames, interval=20, blit=False, repeat=False)
+    return data, ani
 
 
 def build_default_map() -> GridMap:
@@ -552,6 +662,104 @@ def build_default_map() -> GridMap:
     gm.add_rect_obstacle(7.2, 2.0, 9.0, 3.0)
     return gm
 
+def task2_plan_and_follow_animated(dynamic: bool = True):
+    dd = DifferentialDrive(DiffDriveParams())
+    follower = WaypointFollower(dd)
+
+    gm = build_default_map()
+    inflated = gm.inflate(radius_m=0.25)
+
+    start_pose = np.array([0.8, 0.8, 0.0], dtype=float)
+    goal_xy = np.array([9.2, 9.2], dtype=float)
+
+    start_cell = gm.world_to_cell(start_pose[0], start_pose[1])
+    goal_cell = gm.world_to_cell(goal_xy[0], goal_xy[1])
+
+    path_cells = astar(inflated, start_cell, goal_cell)
+    if path_cells is None:
+        raise RuntimeError("No path found.")
+    waypoints = np.array([gm.cell_to_world(i, j) for (i, j) in path_cells], dtype=float)
+
+    # Simulate trajectory (store poses)
+    dt = 0.05
+    pose = start_pose.copy()
+    traj = [pose.copy()]
+
+    moving_block_center = np.array([4.2, 7.8], dtype=float)
+    moving_block_vel = np.array([0.02, -0.03], dtype=float)
+
+    wp_idx = 0
+    total_t = 0.0
+
+    for step in range(3000):
+        total_t += dt
+
+        # Dynamic obstacle + simple replan (optional)
+        if dynamic:
+            moving_block_center[:] = moving_block_center + moving_block_vel
+            for k in range(2):
+                if moving_block_center[k] < 1.0 or moving_block_center[k] > 9.0:
+                    moving_block_vel[k] *= -1.0
+
+            gm_dyn = build_default_map()
+            cx, cy = float(moving_block_center[0]), float(moving_block_center[1])
+            gm_dyn.add_rect_obstacle(cx - 0.4, cy - 0.4, cx + 0.4, cy + 0.4)
+            inflated = gm_dyn.inflate(radius_m=0.25)
+
+            if step % 60 == 0:
+                start_c = gm.world_to_cell(pose[0], pose[1])
+                p = astar(inflated, start_c, goal_cell)
+                if p is not None:
+                    waypoints = np.array([gm.cell_to_world(i, j) for (i, j) in p], dtype=float)
+                    wp_idx = 0
+
+        while wp_idx < len(waypoints) - 1 and np.linalg.norm(waypoints[wp_idx] - pose[:2]) < 0.25:
+            wp_idx += 1
+
+        target = waypoints[wp_idx]
+        v, omega = follower.control(pose, target)
+        wl, wr = follower.vomega_to_wheels(v, omega)
+        v2, om2 = dd.wheel_speeds_to_body_twist(wl, wr)
+
+        pose[0], pose[1], pose[2] = dd.integrate_pose(pose[0], pose[1], pose[2], v2, om2, dt)
+        traj.append(pose.copy())
+
+        if np.linalg.norm(pose[:2] - goal_xy) < 0.25:
+            break
+
+    traj = np.array(traj, dtype=float)
+
+    # --- Animate ---
+    fig, ax = plt.subplots()
+    ax.set_title("Task 2 (Animated): A* + Navigation")
+    ax.set_xlabel("x (m)")
+    ax.set_ylabel("y (m)")
+    ax.set_xlim(0, gm.size_m)
+    ax.set_ylim(0, gm.size_m)
+    ax.set_aspect("equal")
+
+    # draw occupancy each frame? (expensive) → we’ll draw once (static final inflated)
+    im = ax.imshow(inflated, origin="lower", extent=[0, gm.size_m, 0, gm.size_m], interpolation="nearest")
+
+    (path_ln,) = ax.plot(waypoints[:, 0], waypoints[:, 1], linewidth=2, label="Planned path")
+    traj_ln = init_line(ax, "Executed trajectory")
+    ax.scatter([start_pose[0], goal_xy[0]], [start_pose[1], goal_xy[1]], marker="o")
+
+    robot_poly = plt.Polygon(robot_triangle(traj[0]), closed=True)
+    ax.add_patch(robot_poly)
+
+    ax.legend(loc="upper right")
+
+    stride = 2
+    frames = range(0, len(traj), stride)
+
+    def update(i):
+        traj_ln.set_data(traj[:i+1, 0], traj[:i+1, 1])
+        set_poly(robot_poly, robot_triangle(traj[i]))
+        return traj_ln, robot_poly, path_ln, im
+
+    ani = animation.FuncAnimation(fig, update, frames=frames, interval=20, blit=False, repeat=False)
+    return (gm, inflated, waypoints, traj), ani
 
 def task2_plan_and_follow(dynamic: bool = True):
     dd = DifferentialDrive(DiffDriveParams())
@@ -661,6 +869,122 @@ def task2_plan_and_follow(dynamic: bool = True):
     print(f"Suboptimality ratio (len/straight): {path_length/straight:.2f}")
     return gm, inflated, waypoints, traj
 
+def task3_ekf_localization_animated():
+    dd = DifferentialDrive(DiffDriveParams())
+    follower = WaypointFollower(dd)
+    gm = build_default_map()
+    inflated = gm.inflate(radius_m=0.25)
+
+    start_pose = np.array([0.8, 0.8, 0.0], dtype=float)
+    goal_xy = np.array([9.2, 9.2], dtype=float)
+
+    start_cell = gm.world_to_cell(start_pose[0], start_pose[1])
+    goal_cell = gm.world_to_cell(goal_xy[0], goal_xy[1])
+    path_cells = astar(inflated, start_cell, goal_cell)
+    if path_cells is None:
+        raise RuntimeError("No path found for Task 3.")
+    waypoints = np.array([gm.cell_to_world(i, j) for (i, j) in path_cells], dtype=float)
+
+    landmarks = {
+        1: (1.5, 8.5),
+        2: (3.8, 5.0),
+        3: (6.5, 8.0),
+        4: (8.5, 4.5),
+        5: (9.0, 1.2),
+    }
+
+    ekfp = EKFParams()
+    dt = 0.05
+
+    gt = start_pose.copy()
+    odom = start_pose.copy()
+    mu = start_pose.copy()
+    Sigma = np.diag([0.05**2, 0.05**2, math.radians(5.0)**2])
+
+    gt_traj, od_traj, ekf_traj, Sigmas = [gt.copy()], [odom.copy()], [mu.copy()], [Sigma.copy()]
+
+    wp_idx = 0
+    for step in range(2500):
+        while wp_idx < len(waypoints) - 1 and np.linalg.norm(waypoints[wp_idx] - mu[:2]) < 0.25:
+            wp_idx += 1
+        target = waypoints[wp_idx]
+
+        v_cmd, om_cmd = follower.control(mu, target)
+        u = np.array([v_cmd, om_cmd], dtype=float)
+
+        v_gt = v_cmd + np.random.randn() * ekfp.sigma_v
+        om_gt = om_cmd + np.random.randn() * ekfp.sigma_omega
+        gt[0], gt[1], gt[2] = dd.integrate_pose(gt[0], gt[1], gt[2], v_gt, om_gt, dt)
+
+        odom[0], odom[1], odom[2] = dd.integrate_pose(odom[0], odom[1], odom[2], v_cmd, om_cmd, dt)
+
+        z = sense_landmarks(gt, landmarks, max_range=6.0, ekfp=ekfp)
+
+        mu, Sigma = ekf_predict(mu, Sigma, u, dt, ekfp)
+        mu, Sigma = ekf_update_landmarks(mu, Sigma, z, landmarks, ekfp)
+
+        gt_traj.append(gt.copy())
+        od_traj.append(odom.copy())
+        ekf_traj.append(mu.copy())
+        Sigmas.append(Sigma.copy())
+
+        if np.linalg.norm(gt[:2] - goal_xy) < 0.25:
+            break
+
+    gt_traj = np.array(gt_traj)
+    od_traj = np.array(od_traj)
+    ekf_traj = np.array(ekf_traj)
+
+    # --- Animate ---
+    fig, ax = plt.subplots()
+    ax.set_title("Task 3 (Animated): EKF Localization")
+    ax.set_xlabel("x (m)")
+    ax.set_ylabel("y (m)")
+    ax.set_xlim(0, gm.size_m)
+    ax.set_ylim(0, gm.size_m)
+    ax.set_aspect("equal")
+
+    ax.imshow(inflated, origin="lower", extent=[0, gm.size_m, 0, gm.size_m], interpolation="nearest")
+
+    # Landmarks
+    lxy = np.array(list(landmarks.values()))
+    ax.scatter(lxy[:, 0], lxy[:, 1], marker="x")
+
+    ln_gt = init_line(ax, "Ground-truth")
+    ln_od = init_line(ax, "Odometry")
+    ln_ek = init_line(ax, "EKF")
+
+    robot_poly = plt.Polygon(robot_triangle(ekf_traj[0]), closed=True)
+    ax.add_patch(robot_poly)
+
+    # covariance ellipse line
+    (ell_ln,) = ax.plot([], [], linewidth=1)
+
+    ax.legend(loc="upper right")
+
+    stride = 2
+    frames = range(0, len(ekf_traj), stride)
+
+    def update(i):
+        ln_gt.set_data(gt_traj[:i+1, 0], gt_traj[:i+1, 1])
+        ln_od.set_data(od_traj[:i+1, 0], od_traj[:i+1, 1])
+        ln_ek.set_data(ekf_traj[:i+1, 0], ekf_traj[:i+1, 1])
+
+        set_poly(robot_poly, robot_triangle(ekf_traj[i]))
+
+        # 2-sigma ellipse on EKF position
+        S = Sigmas[i]
+        ell = cov_ellipse_points(ekf_traj[i, :2], S[:2, :2], n_std=2.0)
+        ell_ln.set_data(ell[:, 0], ell[:, 1])
+
+        err_odom = np.linalg.norm(gt_traj[i, :2] - od_traj[i, :2])
+        err_ekf = np.linalg.norm(gt_traj[i, :2] - ekf_traj[i, :2])
+        ax.set_title(f"Task 3 (Animated): Odom err={err_odom:.2f} m, EKF err={err_ekf:.2f} m")
+
+        return ln_gt, ln_od, ln_ek, robot_poly, ell_ln
+
+    ani = animation.FuncAnimation(fig, update, frames=frames, interval=20, blit=False, repeat=False)
+    return (gt_traj, od_traj, ekf_traj, Sigmas, landmarks), ani
 
 def task3_ekf_localization_demo():
     # Ground-truth simulation using Task2-like motion: follow a planned path
@@ -888,19 +1212,17 @@ def task3_ekf_slam_demo():
 def main():
     np.random.seed(7)
 
-    # ---- Task 1
-    task1_demo()
+    # Task 1 animation
+    _, ani1 = task1_demo_animated()
 
-    # ---- Task 2 (dynamic=True adds moving obstacle + periodic replan)
-    task2_plan_and_follow(dynamic=True)
+    # Task 2 animation
+    _, ani2 = task2_plan_and_follow_animated(dynamic=True)
 
-    # ---- Task 3 (EKF localization)
-    task3_ekf_localization_demo()
-
-    # ---- Task 3 optional: EKF-SLAM
-    task3_ekf_slam_demo()
+    # Task 3 animation
+    _, ani3 = task3_ekf_localization_animated()
 
     plt.show()
+
 
 
 if __name__ == "__main__":
