@@ -262,6 +262,34 @@ class GridMap:
         i1, j1 = self.world_to_cell(x1, y1)
         self.occ[i0:i1 + 1, j0:j1 + 1] = 1
 
+    def inflate(self, radius_m: float) -> np.ndarray:
+        """
+        Inflate obstacles by radius (robot + safety margin) using a circular kernel.
+        Returns a NEW inflated grid (doesn't modify self.occ).
+        """
+        r = int(np.ceil(radius_m / self.res_m))
+        inflated = self.occ.copy()
+        if r <= 0:
+            return inflated
+
+        # Circular offsets in cell coordinates
+        offsets = []
+        rr = r * r
+        for di in range(-r, r + 1):
+            for dj in range(-r, r + 1):
+                if di * di + dj * dj <= rr:
+                    offsets.append((di, dj))
+
+        occ_idx = np.argwhere(self.occ == 1)
+        for (i, j) in occ_idx:
+            for (di, dj) in offsets:
+                ni, nj = i + di, j + dj
+                if 0 <= ni < self.n and 0 <= nj < self.n:
+                    inflated[ni, nj] = 1
+
+        return inflated
+print("GridMap.inflate exists?", hasattr(GridMap(), "inflate"))
+
 def inflate(self, radius_m: float) -> np.ndarray:
     """Inflate obstacles by radius (robot + safety margin) using a circular kernel."""
     r = int(np.ceil(radius_m / self.res_m))
@@ -667,7 +695,15 @@ def task2_plan_and_follow_animated(dynamic: bool = True):
     follower = WaypointFollower(dd)
 
     gm = build_default_map()
-    inflated = gm.inflate(radius_m=0.25)
+
+    # --- Clearance parameters ---
+    robot_radius_m = 0.18       # pick what matches your robot footprint
+    safety_margin_m = 0.12      # extra clearance you want from obstacles
+    min_clearance_m = robot_radius_m + safety_margin_m
+
+    # Initial map (static)
+    occ = gm.occ.copy()
+    inflated = gm.inflate(min_clearance_m)
 
     start_pose = np.array([0.8, 0.8, 0.0], dtype=float)
     goal_xy = np.array([9.2, 9.2], dtype=float)
@@ -677,13 +713,22 @@ def task2_plan_and_follow_animated(dynamic: bool = True):
 
     path_cells = astar(inflated, start_cell, goal_cell)
     if path_cells is None:
-        raise RuntimeError("No path found.")
+        raise RuntimeError(
+            "No path found with the current clearance. "
+            "Try reducing safety_margin_m or moving obstacles."
+        )
+
     waypoints = np.array([gm.cell_to_world(i, j) for (i, j) in path_cells], dtype=float)
 
-    # Simulate trajectory (store poses)
+    # Simulate trajectory (store poses + maps if dynamic)
     dt = 0.05
     pose = start_pose.copy()
     traj = [pose.copy()]
+
+    # Store map layers for animation (so the translucent clearance can move if dynamic=True)
+    occ_hist = [occ.copy()]
+    infl_hist = [inflated.copy()]
+    wp_hist = [waypoints.copy()]
 
     moving_block_center = np.array([4.2, 7.8], dtype=float)
     moving_block_vel = np.array([0.02, -0.03], dtype=float)
@@ -691,10 +736,13 @@ def task2_plan_and_follow_animated(dynamic: bool = True):
     wp_idx = 0
     total_t = 0.0
 
+    # Waypoint acceptance radius (smaller => less skipping/corner-cutting)
+    wp_reach = 0.12
+
     for step in range(3000):
         total_t += dt
 
-        # Dynamic obstacle + simple replan (optional)
+        # --- Dynamic obstacle update + replan ---
         if dynamic:
             moving_block_center[:] = moving_block_center + moving_block_vel
             for k in range(2):
@@ -704,8 +752,11 @@ def task2_plan_and_follow_animated(dynamic: bool = True):
             gm_dyn = build_default_map()
             cx, cy = float(moving_block_center[0]), float(moving_block_center[1])
             gm_dyn.add_rect_obstacle(cx - 0.4, cy - 0.4, cx + 0.4, cy + 0.4)
-            inflated = gm_dyn.inflate(radius_m=0.25)
 
+            occ = gm_dyn.occ.copy()
+            inflated = gm_dyn.inflate(min_clearance_m)
+
+            # Replan periodically from current pose
             if step % 60 == 0:
                 start_c = gm.world_to_cell(pose[0], pose[1])
                 p = astar(inflated, start_c, goal_cell)
@@ -713,16 +764,51 @@ def task2_plan_and_follow_animated(dynamic: bool = True):
                     waypoints = np.array([gm.cell_to_world(i, j) for (i, j) in p], dtype=float)
                     wp_idx = 0
 
-        while wp_idx < len(waypoints) - 1 and np.linalg.norm(waypoints[wp_idx] - pose[:2]) < 0.25:
+        # --- Waypoint progression (NO skipping with while-loop) ---
+        if wp_idx < len(waypoints) - 1 and np.linalg.norm(waypoints[wp_idx] - pose[:2]) < wp_reach:
             wp_idx += 1
 
         target = waypoints[wp_idx]
-        v, omega = follower.control(pose, target)
-        wl, wr = follower.vomega_to_wheels(v, omega)
-        v2, om2 = dd.wheel_speeds_to_body_twist(wl, wr)
 
+        # Nominal control
+        v, omega = follower.control(pose, target)
+
+        # --- Safety gate: prevent entering inflated (clearance) region ---
+        v_safe = v
+        omega_safe = omega
+        safe = False
+
+        for _ in range(10):
+            wl, wr = follower.vomega_to_wheels(v_safe, omega_safe)
+            v2, om2 = dd.wheel_speeds_to_body_twist(wl, wr)
+
+            x_next, y_next, th_next = dd.integrate_pose(
+                pose[0], pose[1], pose[2], v2, om2, dt
+            )
+            p_next = np.array([x_next, y_next], dtype=float)
+
+            # Check segment (not just endpoint) to avoid corner cutting
+            if segment_is_free(gm, inflated, pose[:2], p_next):
+                safe = True
+                break
+
+            # Not safe => reduce speed
+            v_safe *= 0.5
+
+        if not safe:
+            # If still unsafe, rotate in place toward target (and keep trying next step)
+            v_safe = 0.0
+            omega_safe = np.clip(omega_safe, -follower.omega_max, follower.omega_max)
+
+        # Apply safe motion
+        wl, wr = follower.vomega_to_wheels(v_safe, omega_safe)
+        v2, om2 = dd.wheel_speeds_to_body_twist(wl, wr)
         pose[0], pose[1], pose[2] = dd.integrate_pose(pose[0], pose[1], pose[2], v2, om2, dt)
+
         traj.append(pose.copy())
+        occ_hist.append(occ.copy())
+        infl_hist.append(inflated.copy())
+        wp_hist.append(waypoints.copy())
 
         if np.linalg.norm(pose[:2] - goal_xy) < 0.25:
             break
@@ -731,20 +817,22 @@ def task2_plan_and_follow_animated(dynamic: bool = True):
 
     # --- Animate ---
     fig, ax = plt.subplots()
-    ax.set_title("Task 2 (Animated): A* + Navigation")
+    ax.set_title("Task 2 (Animated): A* + Navigation with Clearance Constraint")
     ax.set_xlabel("x (m)")
     ax.set_ylabel("y (m)")
     ax.set_xlim(0, gm.size_m)
     ax.set_ylim(0, gm.size_m)
     ax.set_aspect("equal")
 
-    # draw occupancy each frame? (expensive) → we’ll draw once (static final inflated)
-    im = ax.imshow(inflated, origin="lower", extent=[0, gm.size_m, 0, gm.size_m], interpolation="nearest")
+    # Draw translucent inflated region + solid obstacles (frame 0)
+    im_infl, im_occ = draw_obstacles_with_clearance(ax, gm, occ_hist[0], infl_hist[0])
 
-    (path_ln,) = ax.plot(waypoints[:, 0], waypoints[:, 1], linewidth=2, label="Planned path")
+    # Planned path + executed trajectory
+    (path_ln,) = ax.plot(wp_hist[0][:, 0], wp_hist[0][:, 1], linewidth=2, label="Planned path")
     traj_ln = init_line(ax, "Executed trajectory")
     ax.scatter([start_pose[0], goal_xy[0]], [start_pose[1], goal_xy[1]], marker="o")
 
+    # Robot icon
     robot_poly = plt.Polygon(robot_triangle(traj[0]), closed=True)
     ax.add_patch(robot_poly)
 
@@ -754,12 +842,26 @@ def task2_plan_and_follow_animated(dynamic: bool = True):
     frames = range(0, len(traj), stride)
 
     def update(i):
+        # Update map overlays (needed if dynamic=True)
+        infl_mask = np.ma.masked_where(infl_hist[i] == 0, infl_hist[i])
+        occ_mask  = np.ma.masked_where(occ_hist[i] == 0, occ_hist[i])
+        im_infl.set_data(infl_mask)
+        im_occ.set_data(occ_mask)
+
+        # Update path (if replanned)
+        path_ln.set_data(wp_hist[i][:, 0], wp_hist[i][:, 1])
+
+        # Update trajectory + robot icon
         traj_ln.set_data(traj[:i+1, 0], traj[:i+1, 1])
         set_poly(robot_poly, robot_triangle(traj[i]))
-        return traj_ln, robot_poly, path_ln, im
+
+        ax.set_title(
+            f"Task 2 (Animated): Clearance={min_clearance_m:.2f}m | step={i}/{len(traj)-1}"
+        )
+        return im_infl, im_occ, path_ln, traj_ln, robot_poly
 
     ani = animation.FuncAnimation(fig, update, frames=frames, interval=20, blit=False, repeat=False)
-    return (gm, inflated, waypoints, traj), ani
+    return (gm, infl_hist[-1], wp_hist[-1], traj), ani
 
 def task2_plan_and_follow(dynamic: bool = True):
     dd = DifferentialDrive(DiffDriveParams())
@@ -1212,14 +1314,16 @@ def task3_ekf_slam_demo():
 def main():
     np.random.seed(7)
 
-    # Task 1 animation
+    anims = []  # keep references so they don't get garbage collected
+
     _, ani1 = task1_demo_animated()
+    anims.append(ani1)
 
-    # Task 2 animation
     _, ani2 = task2_plan_and_follow_animated(dynamic=True)
+    anims.append(ani2)
 
-    # Task 3 animation
     _, ani3 = task3_ekf_localization_animated()
+    anims.append(ani3)
 
     plt.show()
 
